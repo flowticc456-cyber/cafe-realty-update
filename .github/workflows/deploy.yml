@@ -1,0 +1,79 @@
+name: 자동 배포
+# parts/ 에 올라온 exe 조각을 합쳐 검사한 뒤 릴리스로 올림 (이 저장소에 기본으로 주어지는 권한만 씀)
+on:
+  push:
+    branches: [main]
+    paths: ['parts/**']
+permissions:
+  contents: write
+concurrency: deploy
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.r.outputs.version }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: r
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, io, json, os, zipfile
+          m = json.load(open('parts/manifest.json'))
+          data = b''.join(open(f'parts/p{i:02d}', 'rb').read() for i in range(m['parts']))
+          assert hashlib.sha256(data).hexdigest() == m['zip_sha256'], 'zip checksum mismatch'
+          z = zipfile.ZipFile(io.BytesIO(data))
+          os.makedirs('dist')
+          for n in ('cafe_realty.exe', 'version.json'):
+              open(f'dist/{n}', 'wb').write(z.read(n))
+          v = json.load(open('dist/version.json'))
+          assert v['version'] == m['version'], 'version mismatch'
+          assert hashlib.sha256(open('dist/cafe_realty.exe', 'rb').read()).hexdigest() == v['sha256'], 'exe checksum mismatch'
+          open(os.environ['GITHUB_OUTPUT'], 'a').write(f"version={v['version']}\n")
+          PY
+          V="v$(python3 -c "import json;print(json.load(open('dist/version.json'))['version'])")"
+          if gh release view "$V" >/dev/null 2>&1; then echo "$V 는 이미 배포됨"; exit 0; fi
+          gh release create "$V" dist/cafe_realty.exe dist/version.json --title "$V" --notes "자동 배포" --latest
+  update-test:
+    needs: release
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPDATE_REPO: ${{ github.repository }}
+    steps:
+      - name: 이전 버전 exe가 스스로 새 버전으로 바뀌는지 시험
+        shell: pwsh
+        run: |
+          $v = '${{ needs.release.outputs.version }}'
+          $tags = gh release list --repo $env:UPDATE_REPO --limit 5 --json tagName --jq '.[].tagName'
+          $prev = $tags | Where-Object { $_ -ne "v$v" } | Select-Object -First 1
+          if (-not $prev) { 'first release - nothing to test'; exit 0 }
+          $d = Join-Path $env:RUNNER_TEMP 'updtest'
+          New-Item -ItemType Directory -Force $d | Out-Null
+          gh release download $prev --repo $env:UPDATE_REPO --pattern cafe_realty.exe --dir $d
+          $exe = Join-Path $d 'cafe_realty.exe'
+          # 배포 직후에는 latest가 잠깐 옛 버전을 가리키므로, 새 버전이 보일 때까지 기다림
+          $info = $null
+          foreach ($i in 1..60) {
+            try { $info = (Invoke-WebRequest "https://github.com/$env:UPDATE_REPO/releases/latest/download/version.json" -UseBasicParsing).Content; if ($info -is [byte[]]) { $info = [Text.Encoding]::UTF8.GetString($info) }; $info = $info | ConvertFrom-Json } catch { $info = $null }
+            "latest=$($info.version) (try $i)"
+            if ($info.version -eq $v) { break }
+            Start-Sleep 5
+          }
+          if ($info.version -ne $v) { throw "latest is still $($info.version)" }
+          $want = $info.sha256
+          $ok = $false
+          Start-Process $exe -WorkingDirectory $d
+          foreach ($i in 1..140) {
+            Start-Sleep 3
+            if ((Test-Path $exe) -and ((Get-FileHash $exe -ErrorAction SilentlyContinue).Hash -eq $want)) { $ok = $true; break }
+          }
+          Start-Sleep 25
+          $alive = @(Get-Process cafe_realty -ErrorAction SilentlyContinue).Count
+          $left = Test-Path "$exe.old"
+          "prev=$prev replaced=$ok running=$alive old_left=$left"
+          Stop-Process -Name cafe_realty -Force -ErrorAction SilentlyContinue
+          if (-not $ok -or $alive -eq 0) { throw 'auto update failed' }
+          "::notice::auto update OK: $prev -> v$v (running=$alive, old_left=$left)"
