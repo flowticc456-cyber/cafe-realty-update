@@ -1,1 +1,19 @@
-{"parts": 13, "zip_sha256": "ca19bf13b9ce5b384f937d4790b6ab3fac6e02801dd587671b85cf99a5da853a", "version": "1.0.40"}
+{
+  "version": "1.0.41",
+  "sha256": "574abed770614c9aaf4521896e4a6e02b72538fa617d01e5a839070336ac9dd6",
+  "size": 36798310,
+  "parts": [
+    "part_00",
+    "part_01",
+    "part_02",
+    "part_03",
+    "part_04",
+    "part_05",
+    "part_06",
+    "part_07",
+    "part_08",
+    "part_09",
+    "part_10",
+    "part_11"
+  ]
+}
